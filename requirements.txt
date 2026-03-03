@@ -1,5 +1,6 @@
 assemblyline
 assemblyline-v4-service
+cryptography
 tnefparse
 olefile
 beautifulsoup4

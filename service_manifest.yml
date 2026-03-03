@@ -251,6 +251,14 @@ heuristics:
       _RDATA is a non-standard section name for PEs, and the fact that it is extractable
       is trending towards suspicious.
 
+  - heur_id: 29
+    name: Extracted from IntuneWin package
+    score: 0
+    filetype: "archive/.*"
+    description: >-
+      Files were extracted from a Microsoft Intune Win32 app package (.intunewin).
+      The package was decrypted using the AES-256-CBC key embedded in Detection.xml.
+
 docker_config:
   image: ${REGISTRY}cccs/assemblyline-service-extract:$SERVICE_TAG
   cpu_cores: 1.0

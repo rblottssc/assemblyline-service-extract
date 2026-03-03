@@ -14,6 +14,7 @@ import sys
 import tarfile
 import tempfile
 import traceback
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections import defaultdict
@@ -32,6 +33,7 @@ import sfextract
 import sfextract.setupfactory7
 import sfextract.setupfactory8
 import zstandard
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from assemblyline.common import forge
 from assemblyline.common.constants import MAX_INT
 from assemblyline.common.entropy import BufferedCalculator
@@ -346,6 +348,9 @@ class Extract(ServiceBase):
             summary_section_heuristic = 4
             if request.file_type == "android/apk" and extracted and request.get_param("use_custom_safelisting"):
                 extracted, safelisted_extracted = self.jar_safelisting(extracted, safelisted_extracted)
+        elif request.file_type.startswith("archive/") and self._is_intunewin(request.file_path):
+            extracted = self.extract_intunewin(request)
+            summary_section_heuristic = 29
         elif request.file_type.startswith("archive/"):
             extracted, password_protected = self.extract_zip(request, request.file_path, request.file_type)
             summary_section_heuristic = 1
@@ -2123,6 +2128,113 @@ class Extract(ServiceBase):
 
         for child in files_found:
             extracted_children.append([output_path + "/" + child, child, sys._getframe().f_code.co_name])
+
+        return extracted_children
+
+    def _is_intunewin(self, file_path: str) -> bool:
+        """Check whether a file is a Microsoft Intune Win32 package (.intunewin).
+
+        An intunewin bundle is a ZIP archive that contains both a Detection.xml metadata
+        file and an AES-256-CBC encrypted inner archive called IntunePackage.intunewin.
+
+        Args:
+            file_path: Path to the file to inspect.
+
+        Returns:
+            True if the file looks like an intunewin bundle, False otherwise.
+        """
+        try:
+            with zipfile.ZipFile(file_path, "r") as zf:
+                names = zf.namelist()
+                return "Detection.xml" in names and "IntunePackage.intunewin" in names
+        except Exception:
+            return False
+
+    def extract_intunewin(self, request: ServiceRequest) -> list:
+        """Extract files from a Microsoft Intune Win32 package (.intunewin).
+
+        An intunewin bundle is a ZIP archive containing:
+          - Detection.xml  - XML metadata that includes the AES-256-CBC key and IV
+          - IntunePackage.intunewin - the payload encrypted with that key/IV
+
+        The payload, once decrypted, is a standard ZIP archive whose contents are
+        re-submitted to AssemblyLine for further analysis.
+
+        Args:
+            request: AL request object.
+
+        Returns:
+            List of extracted file tuples: [file_path, display_name, method_name]
+        """
+        extracted_children = []
+        intunewin_ns = "http://schemas.microsoft.com/IntuneWinIntune"
+
+        try:
+            with zipfile.ZipFile(request.file_path, "r") as outer_zip:
+                # Parse Detection.xml to retrieve the AES encryption parameters.
+                with outer_zip.open("Detection.xml") as xml_file:
+                    tree = ET.parse(xml_file)
+                    root = tree.getroot()
+
+                ns = {"ms": intunewin_ns}
+                enc_key_el = root.find(".//ms:EncryptionKey", ns) or root.find(".//EncryptionKey")
+                iv_el = root.find(".//ms:InitializationVector", ns) or root.find(".//InitializationVector")
+                file_digest_el = root.find(".//ms:FileDigest", ns) or root.find(".//FileDigest")
+                file_digest_alg_el = root.find(".//ms:FileDigestAlgorithm", ns) or root.find(".//FileDigestAlgorithm")
+
+                if enc_key_el is None or iv_el is None:
+                    self.log.warning(
+                        "extract_intunewin: Detection.xml is missing EncryptionKey or InitializationVector"
+                    )
+                    return extracted_children
+
+                key = base64.b64decode(enc_key_el.text.strip())
+                iv = base64.b64decode(iv_el.text.strip())
+
+                # Read the encrypted inner package.
+                with outer_zip.open("IntunePackage.intunewin") as enc_file:
+                    encrypted_data = enc_file.read()
+
+            # Decrypt the payload with AES-256-CBC.
+            cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+            decryptor = cipher.decryptor()
+            decrypted_data = decryptor.update(encrypted_data) + decryptor.finalize()
+
+            # Strip PKCS7 padding.
+            if decrypted_data:
+                pad_len = decrypted_data[-1]
+                if 1 <= pad_len <= 16:
+                    decrypted_data = decrypted_data[:-pad_len]
+
+            # Verify FileDigest from Detection.xml against the decrypted payload.
+            if file_digest_el is not None and file_digest_el.text:
+                alg = "sha256"
+                if file_digest_alg_el is not None and file_digest_alg_el.text:
+                    alg = file_digest_alg_el.text.strip().lower().replace("-", "") # SHA-256 -> sha256
+                expected_digest = base64.b64decode(file_digest_el.text.strip())
+                actual_digest = hashlib.new(alg, decrypted_data).digest()
+                if actual_digest != expected_digest:
+                    self.log.warning(
+                        f"extract_intunewin: FileDigest mismatch for inner archive within {request.sha256} "
+                        f"(expected {expected_digest.hex()}, got {actual_digest.hex()})"
+                    )
+                    return extracted_children
+
+            # Write the decrypted ZIP to a temporary path inside the working directory.
+            decrypted_zip_path = os.path.join(self.working_directory, "intunewin_payload.zip")
+            with open(decrypted_zip_path, "wb") as f:
+                f.write(decrypted_data)
+
+            # Extract the inner ZIP and queue every file for re-submission.
+            with tempfile.TemporaryDirectory() as temp_dir:
+                with zipfile.ZipFile(decrypted_zip_path, "r") as inner_zip:
+                    inner_zip.extractall(temp_dir)
+                extracted_children.extend(
+                    self._submit_extracted(request, request.file_type, temp_dir, sys._getframe().f_code.co_name)
+                )
+
+        except Exception as e:
+            self.log.warning(f"extract_intunewin: extraction failed for {request.sha256}: {e}")
 
         return extracted_children
 
